@@ -5,6 +5,15 @@ import numpy as np
 import matplotlib.pyplot as plt
 from PIL import Image, ImageTk
 
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from PIL import Image, ImageTk
+
 class MotionAnalyzerApp:
     def __init__(self, master):
         self.master = master
@@ -22,7 +31,7 @@ class MotionAnalyzerApp:
         self.photo_image = None
         self.fase_actual = "INICIO"  # INICIO, TRIM, ESCALA, OBJETO, RASTREO, FIN
         
-        # --- Variables de Interacción ---
+        # --- Variables de Interacción y Rastreo ---
         self.punto_inicial = None
         self.dibujo_temporal = None
         self.escala_bbox = None
@@ -30,31 +39,80 @@ class MotionAnalyzerApp:
         self.pixeles_por_metro = 0
         self.scale_x = 1.0
         self.scale_y = 1.0
+        self.tiempos = []
+        self.pos_x = []
+        self.pos_y = []
+        self.vel_mag = []
+        self.acel_mag = []
 
         # --- Adaptación a la pantalla ---
         screen_width = master.winfo_screenwidth()
         screen_height = master.winfo_screenheight()
-        controls_height_estimate = 150  # px para barras de estado, sliders, botones
-        self.max_video_width = screen_width - 40 # Margen para bordes de ventana
+        # Estimar el ancho del panel de gráficos y el alto de los controles
+        graphs_width_estimate = 450 
+        controls_height_estimate = 150 
+        self.max_video_width = screen_width - graphs_width_estimate
         self.max_video_height = screen_height - controls_height_estimate
 
-        # --- Widgets ---
-        self.canvas = tk.Canvas(master, bg="black")
+        # --- Layout Principal ---
+        # Frame superior para video y gráficos
+        top_frame = tk.Frame(master)
+        top_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        
+        # Frame inferior para todos los controles
+        bottom_controls_frame = tk.Frame(master)
+        bottom_controls_frame.pack(side=tk.BOTTOM, fill=tk.X, expand=False)
+
+        # Paneles dentro del frame superior
+        self.video_frame = tk.Frame(top_frame)
+        self.video_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.graphs_frame = tk.Frame(top_frame, width=graphs_width_estimate)
+        self.graphs_frame.pack(side=tk.RIGHT, fill=tk.Y, expand=False)
+        self.graphs_frame.pack_propagate(False) # Evita que el frame se encoja
+
+        # --- Widgets de Video ---
+        self.canvas = tk.Canvas(self.video_frame, bg="black")
         self.canvas.pack(fill="both", expand=True)
 
-        self.status_label = tk.Label(master, text="Bienvenido. Por favor, carga un video para comenzar.", bd=1, relief=tk.SUNKEN, anchor=tk.W)
-        self.status_label.pack(side=tk.BOTTOM, fill=tk.X)
+        # --- Widgets de Gráficos (Matplotlib embebido) ---
+        self.fig = Figure(figsize=(5, 7), dpi=90)
+        self.fig.tight_layout(pad=3.0)
+        
+        self.ax_pos = self.fig.add_subplot(311)
+        self.ax_vel = self.fig.add_subplot(312)
+        self.ax_acel = self.fig.add_subplot(313)
 
-        # --- Frame para la línea de tiempo ---
-        self.timeline_frame = tk.Frame(master)
+        self.line_pos_x, = self.ax_pos.plot([], [], lw=2, label='Posición X')
+        self.line_pos_y, = self.ax_pos.plot([], [], lw=2, label='Posición Y')
+        self.line_vel, = self.ax_vel.plot([], [], lw=2, label='Velocidad')
+        self.line_acel, = self.ax_acel.plot([], [], lw=2, label='Aceleración')
+        
+        for ax in [self.ax_pos, self.ax_vel, self.ax_acel]:
+            ax.grid(True)
+            ax.legend()
+        
+        self.ax_pos.set_ylabel("Posición (m)")
+        self.ax_vel.set_ylabel("Velocidad (m/s)")
+        self.ax_acel.set_ylabel("Aceleración (m/s²)")
+        self.ax_acel.set_xlabel("Tiempo (s)")
+
+        self.fig_canvas = FigureCanvasTkAgg(self.fig, master=self.graphs_frame)
+        self.fig_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self.fig_canvas.draw()
+
+        # --- Widgets de Controles (en el frame inferior) ---
+        self.status_label = tk.Label(bottom_controls_frame, text="Bienvenido. Por favor, carga un video para comenzar.", bd=1, relief=tk.SUNKEN, anchor=tk.W)
+        self.status_label.pack(side=tk.TOP, fill=tk.X)
+
+        self.timeline_frame = tk.Frame(bottom_controls_frame)
         self.start_label = tk.Label(self.timeline_frame, text="Inicio:")
         self.start_slider = tk.Scale(self.timeline_frame, from_=0, to=100, orient=tk.HORIZONTAL, command=self.on_start_slider_update)
         self.end_label = tk.Label(self.timeline_frame, text="Fin:")
         self.end_slider = tk.Scale(self.timeline_frame, from_=0, to=100, orient=tk.HORIZONTAL, command=self.on_end_slider_update)
 
-        # --- Frame para botones y entradas ---
-        control_frame = tk.Frame(master)
-        control_frame.pack(fill=tk.X, side=tk.BOTTOM, padx=5, pady=5)
+        control_frame = tk.Frame(bottom_controls_frame)
+        control_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=5)
 
         self.btn_load = tk.Button(control_frame, text="Cargar Video", command=self.load_video)
         self.btn_load.pack(side=tk.LEFT)
@@ -83,18 +141,12 @@ class MotionAnalyzerApp:
         if self.cap:
             self.cap.release()
         
-        # Restablecer variables de estado
+        # Restablecer variables de estado y datos
         self.video_path = None
         self.cap = None
         self.fps = 0
         self.dt = 0
-        self.total_frames = 0
-        self.start_frame_num = 0
-        self.end_frame_num = 0
-        self.frame_interactivo = None
-        self.photo_image = None
         self.fase_actual = "INICIO"
-        
         self.punto_inicial = None
         self.dibujo_temporal = None
         self.escala_bbox = None
@@ -102,10 +154,10 @@ class MotionAnalyzerApp:
         self.pixeles_por_metro = 0
         self.scale_x = 1.0
         self.scale_y = 1.0
-        
+        self.tiempos, self.pos_x, self.pos_y, self.vel_mag, self.acel_mag = [], [], [], [], []
+
         # Limpiar y ocultar widgets
         self.canvas.delete("all")
-        self.canvas.config(width=800, height=600) # Reset size
         self.timeline_frame.pack_forget()
         self.scale_label.pack_forget()
         self.scale_entry.pack_forget()
@@ -115,6 +167,16 @@ class MotionAnalyzerApp:
         self.status_label.config(text="Bienvenido. Por favor, carga un video para comenzar.")
         self.btn_load.config(state=tk.NORMAL)
         self.btn_confirm.config(state=tk.DISABLED)
+
+        # Limpiar gráficos
+        self.line_pos_x.set_data([], [])
+        self.line_pos_y.set_data([], [])
+        self.line_vel.set_data([], [])
+        self.line_acel.set_data([], [])
+        for ax in [self.ax_pos, self.ax_vel, self.ax_acel]:
+            ax.relim()
+            ax.autoscale_view()
+        self.fig_canvas.draw()
 
     def load_video(self):
         # Resetear estado al cargar un nuevo video
@@ -354,32 +416,66 @@ class MotionAnalyzerApp:
             return
 
         current_frame_pos = self.cap.get(cv2.CAP_PROP_POS_FRAMES)
-        if self.end_frame_num != 0 and current_frame_pos > self.end_frame_num: # end_frame_num can be 0 if video has 1 frame
-            self.fase_actual = "FIN"
-            self.calculate_and_plot()
+        if self.end_frame_num != 0 and current_frame_pos > self.end_frame_num:
+            self.finish_tracking()
             return
             
         ret, frame = self.cap.read()
         if not ret:
-            self.fase_actual = "FIN"
-            self.calculate_and_plot()
+            self.finish_tracking()
             return
 
         success, bbox = self.tracker.update(frame)
 
         if success:
-            # bbox is in original frame coordinates, need to scale down to draw on canvas
-            p1 = (int(bbox[0] / self.scale_x), int(bbox[1] / self.scale_y))
-            p2 = (int((bbox[0] + bbox[2]) / self.scale_x), int((bbox[1] + bbox[3]) / self.scale_y))
-            # The frame for showing is the original one, we draw the scaled-down box on it before showing
             cv2.rectangle(frame, (int(bbox[0]), int(bbox[1])), (int(bbox[0]+bbox[2]), int(bbox[1]+bbox[3])), (255, 0, 0), 2, 1)
 
-            centro_x = bbox[0] + bbox[2] / 2
-            centro_y = bbox[1] + bbox[3] / 2
-            self.posiciones_pixeles.append((centro_x, centro_y))
+            centro_x_px = bbox[0] + bbox[2] / 2
+            centro_y_px = bbox[1] + bbox[3] / 2
+            
+            # Realizar cálculos en tiempo real
+            current_time = current_frame_pos * self.dt
+            self.tiempos.append(current_time)
+            self.pos_x.append(centro_x_px / self.pixeles_por_metro)
+            self.pos_y.append(centro_y_px / self.pixeles_por_metro)
+
+            # Actualizar gráfico de posición
+            self.line_pos_x.set_data(self.tiempos, self.pos_x)
+            self.line_pos_y.set_data(self.tiempos, self.pos_y)
+            self.ax_pos.relim()
+            self.ax_pos.autoscale_view()
+
+            # Calcular y graficar velocidad (si hay suficientes datos)
+            if len(self.tiempos) > 1:
+                dt_real = self.tiempos[-1] - self.tiempos[-2]
+                if dt_real > 0:
+                    vx = (self.pos_x[-1] - self.pos_x[-2]) / dt_real
+                    vy = (self.pos_y[-1] - self.pos_y[-2]) / dt_real
+                    self.vel_mag.append(np.sqrt(vx**2 + vy**2))
+                    # El tiempo para la velocidad es el punto medio
+                    tiempos_v = np.array(self.tiempos[:-1]) + np.diff(self.tiempos)/2
+                    self.line_vel.set_data(tiempos_v, self.vel_mag)
+                    self.ax_vel.relim()
+                    self.ax_vel.autoscale_view()
+
+            # Calcular y graficar aceleración (si hay suficientes datos)
+            if len(self.vel_mag) > 1:
+                tiempos_v = np.array(self.tiempos[:-1]) + np.diff(self.tiempos)/2
+                dt_v = tiempos_v[-1] - tiempos_v[-2]
+                if dt_v > 0:
+                    acel = (self.vel_mag[-1] - self.vel_mag[-2]) / dt_v
+                    self.acel_mag.append(acel)
+                    # El tiempo para la aceleración es el punto medio de los tiempos de velocidad
+                    tiempos_a = np.array(tiempos_v[:-1]) + np.diff(tiempos_v)/2
+                    self.line_acel.set_data(tiempos_a, self.acel_mag)
+                    self.ax_acel.relim()
+                    self.ax_acel.autoscale_view()
+            
+            # Redibujar el canvas de los gráficos
+            self.fig_canvas.draw()
+
         else:
             cv2.putText(frame, "Fallo en el rastreo", (100, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 255), 2)
-            self.posiciones_pixeles.append((np.nan, np.nan))
 
         # Actualizar la etiqueta de estado con el progreso
         if (self.end_frame_num - self.start_frame_num) > 0:
@@ -387,71 +483,26 @@ class MotionAnalyzerApp:
             self.status_label.config(text=f"FASE 4: Rastreo en progreso... {progreso:.1f}%")
 
         self.show_frame(frame)
-        self.master.after(1, self._update_frame) # Bucle de video más rápido para el análisis
+        self.master.after(1, self._update_frame)
 
-    def calculate_and_plot(self):
-        self.status_label.config(text="FASE 5: Calculando y mostrando resultados.")
-        
-        if not self.posiciones_pixeles:
-            messagebox.showinfo("Resultados", "No se capturaron datos de posición.")
-            self.reset_state()
-            return
-
-        posiciones_pixeles = np.array(self.posiciones_pixeles)
-        posiciones_metros = posiciones_pixeles / self.pixeles_por_metro
-        
-        # Ajustar el array de tiempo para que comience desde el inicio del recorte
-        tiempo = (np.arange(len(posiciones_metros)) + self.start_frame_num) * self.dt
-        
-        valid_indices = ~np.isnan(posiciones_metros).any(axis=1)
-        pos_validas = posiciones_metros[valid_indices]
-        tiempo_valido = tiempo[valid_indices]
-
-        if len(pos_validas) < 2:
-            messagebox.showinfo("Resultados", "No hay suficientes datos válidos para calcular velocidad/aceleración.")
-            return
-
-        velocidades = np.diff(pos_validas, axis=0) / np.diff(tiempo_valido)[:, np.newaxis]
-        tiempo_v = (tiempo_valido[:-1] + tiempo_valido[1:]) / 2
-        
-        if len(velocidades) > 1:
-            aceleraciones = np.diff(velocidades, axis=0) / np.diff(tiempo_v)[:, np.newaxis]
-            tiempo_a = (tiempo_v[:-1] + tiempo_v[1:]) / 2
-        else:
-            aceleraciones = np.array([[0,0]])
-            tiempo_a = np.array([0])
-
-        vel_magnitud = np.linalg.norm(velocidades, axis=1)
-        acel_magnitud = np.linalg.norm(aceleraciones, axis=1)
-
-        messagebox.showinfo("Resultados", 
-            f"Análisis completado.\n"
-            f"Velocidad media: {np.mean(vel_magnitud):.3f} m/s\n"
-            f"Aceleración media (si aplica): {np.mean(acel_magnitud):.3f} m/s^2")
-
-        # Gráficas
-        fig, axs = plt.subplots(3, 1, figsize=(10, 15))
-        fig.tight_layout(pad=5.0)
-
-        axs[0].plot(tiempo_valido, pos_validas[:, 0], label='Posición X')
-        axs[0].plot(tiempo_valido, pos_validas[:, 1], label='Posición Y', linestyle='--')
-        axs[0].set(title='Posición vs. Tiempo', xlabel='Tiempo (s)', ylabel='Posición (m)')
-        axs[0].legend()
-        axs[0].grid(True)
-
-        axs[1].plot(tiempo_v, vel_magnitud, label='Magnitud de la Velocidad')
-        axs[1].set(title='Velocidad vs. Tiempo', xlabel='Tiempo (s)', ylabel='Velocidad (m/s)')
-        axs[1].legend()
-        axs[1].grid(True)
-
-        if len(aceleraciones) > 1:
-            axs[2].plot(tiempo_a, acel_magnitud, label='Magnitud de la Aceleración')
-        axs[2].set(title='Aceleración vs. Tiempo', xlabel='Tiempo (s)', ylabel='Aceleración (m/s^2)')
-        axs[2].legend()
-        axs[2].grid(True)
-        
-        plt.show()
+    def finish_tracking(self):
+        self.fase_actual = "FIN"
+        self.status_label.config(text="FASE 5: Análisis completado.")
         self.btn_load.config(state=tk.NORMAL)
+
+        if not self.vel_mag:
+            messagebox.showinfo("Resultados", "Análisis finalizado. No hay suficientes datos para un resumen.")
+            return
+
+        # Calcular promedios para el resumen
+        vel_media = np.mean(self.vel_mag) if self.vel_mag else 0
+        acel_media = np.mean(self.acel_mag) if self.acel_mag else 0
+
+        messagebox.showinfo("Resultados Finales", 
+            f"Análisis completado.\n"
+            f"Velocidad media: {vel_media:.3f} m/s\n"
+            f"Aceleración media (magnitud): {acel_media:.3f} m/s^2")
+        self.reset_state()
 
 
 def main():
